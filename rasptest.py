@@ -86,59 +86,132 @@ except Exception as exc:
 # ---------------------- Shared sensor state ---------------------
 state_lock = threading.Lock()
 sensor_state = {
-    "acc": {"x": 0.0, "y": 0.0, "z": 0.0},
-    "gyro": {"x": 0.0, "y": 0.0, "z": 0.0},
+    # Legacy fields retained for compatibility with the existing web UI.
+    "acc": {"x": None, "y": None, "z": None},
+    "gyro": {"x": None, "y": None, "z": None},  # deg/s (legacy display)
     "temp": None,
-    "pressure": 0.0,             # kPa; retained field for the existing webpage
-    "pressure_kpa": 0.0,
-    "pressure_mpa": 0.0,
-    "adc_voltage": 0.0,          # voltage measured directly at ADS A0
-    "pressure_voltage": 0.0,     # reconstructed sensor output voltage
-    "depth": 0.0,                # metres; assumes gauge pressure
+    "pressure": None,             # kPa; retained field for the existing webpage
+    "pressure_kpa": None,
+    "pressure_mpa": None,
+    "adc_voltage": None,
+    "pressure_voltage": None,
+    "depth": None,
+    # Complete BNO055 dataset: 27 values in total.
+    "bno055": {
+        "euler": {"heading": None, "roll": None, "pitch": None},
+        "quaternion": {"w": None, "x": None, "y": None, "z": None},
+        "acceleration": {"x": None, "y": None, "z": None},
+        "gyroscope": {"x": None, "y": None, "z": None},
+        "magnetometer": {"x": None, "y": None, "z": None},
+        "linear_acceleration": {"x": None, "y": None, "z": None},
+        "gravity": {"x": None, "y": None, "z": None},
+        "temperature": None,
+        "calibration": {"system": None, "gyroscope": None,
+                         "accelerometer": None, "magnetometer": None},
+    },
+    "bno055_units": {
+        "euler": "degree", "quaternion": "unitless",
+        "acceleration": "m/s^2", "gyroscope": "rad/s",
+        "magnetometer": "uT", "linear_acceleration": "m/s^2",
+        "gravity": "m/s^2", "temperature": "degC",
+        "calibration": "0..3 (0=uncalibrated, 3=fully calibrated)",
+    },
+    "bno055_ok": False,
+    "pressure_ok": False,
     "sensor_ok": False,
     "sensor_error": "Sensors have not produced a sample yet",
+    "timestamp": None,
 }
 
-orientation_state = {"pitch": 0.0, "roll": 0.0, "yaw": 0.0}
+orientation_state = {"pitch": None, "roll": None, "yaw": None}
 
 
 def clamp(value, low, high):
     return max(low, min(high, value))
 
 
+def _safe_bno_read(attribute):
+    """Read one BNO055 property independently; keep unavailable values as None."""
+    try:
+        value = getattr(bno055, attribute)
+        if value is None:
+            return None
+        if isinstance(value, (tuple, list)):
+            return [None if item is None else float(item) for item in value]
+        return float(value)
+    except Exception as exc:
+        print(f"[BNO055] {attribute} read error: {exc}")
+        return None
+
+
+def _vector_dict(value, keys):
+    if not isinstance(value, list) or len(value) != len(keys):
+        return {key: None for key in keys}
+    return {key: value[index] for index, key in enumerate(keys)}
+
+
 def read_bno055():
-    """Return acceleration (m/s^2), gyro (deg/s), Euler angles (deg), temperature."""
+    """Read all 27 BNO055 values without allowing one failed register group to hide the others.
+
+    Adafruit driver units: Euler degrees; gyro rad/s; acceleration and gravity m/s^2;
+    magnetometer uT; temperature degC. Calibration order: SYS, GYR, ACC, MAG.
+    """
     if bno055 is None:
         raise RuntimeError("BNO055 is not initialized")
 
-    # Adafruit BNO055 euler order: heading, roll, pitch (degrees).
-    euler = bno055.euler
-    acceleration = bno055.acceleration       # m/s^2, includes gravity
-    gyro_rad_s = bno055.gyro                 # rad/s
-    temperature = bno055.temperature         # sensor temperature, not water temperature
+    euler = _safe_bno_read("euler")
+    quaternion = _safe_bno_read("quaternion")
+    acceleration = _safe_bno_read("acceleration")
+    gyroscope = _safe_bno_read("gyro")
+    magnetometer = _safe_bno_read("magnetic")
+    linear_acceleration = _safe_bno_read("linear_acceleration")
+    gravity = _safe_bno_read("gravity")
+    temperature = _safe_bno_read("temperature")
+    calibration_raw = _safe_bno_read("calibration_status")
 
-    if euler is None or acceleration is None or gyro_rad_s is None:
-        raise RuntimeError("BNO055 returned incomplete data")
+    # Normalize heading only. Keep roll/pitch as supplied by the sensor.
+    if isinstance(euler, list) and len(euler) == 3 and euler[0] is not None:
+        euler[0] = euler[0] % 360.0
 
-    heading, bno_roll, bno_pitch = euler
-    ax, ay, az = acceleration
-    gx, gy, gz = gyro_rad_s
+    calibration = _vector_dict(
+        calibration_raw, ("system", "gyroscope", "accelerometer", "magnetometer")
+    )
+    complete = {
+        "euler": _vector_dict(euler, ("heading", "roll", "pitch")),
+        "quaternion": _vector_dict(quaternion, ("w", "x", "y", "z")),
+        "acceleration": _vector_dict(acceleration, ("x", "y", "z")),
+        "gyroscope": _vector_dict(gyroscope, ("x", "y", "z")),
+        "magnetometer": _vector_dict(magnetometer, ("x", "y", "z")),
+        "linear_acceleration": _vector_dict(linear_acceleration, ("x", "y", "z")),
+        "gravity": _vector_dict(gravity, ("x", "y", "z")),
+        "temperature": temperature,
+        "calibration": calibration,
+    }
 
-    values = [heading, bno_roll, bno_pitch, ax, ay, az, gx, gy, gz]
-    if any(value is None for value in values):
-        raise RuntimeError("BNO055 returned None values")
+    # A sample is usable if at least one BNO055 measurement group was read.
+    measurement_groups = ("euler", "quaternion", "acceleration", "gyroscope",
+                          "magnetometer", "linear_acceleration", "gravity")
+    any_measurement = any(
+        any(value is not None for value in group.values())
+        for name in measurement_groups for group in (complete[name],)
+    )
+    if not any_measurement and temperature is None and all(v is None for v in calibration.values()):
+        raise RuntimeError("No BNO055 data could be read; check I2C connection/power")
 
+    # Legacy fields used by the current page. Preserve gyro display in deg/s.
+    acc = complete["acceleration"]
+    gyro = complete["gyroscope"]
+    e = complete["euler"]
     return {
-        "pitch": float(bno_pitch),
-        "roll": float(bno_roll),
-        "yaw": float(heading),
-        "acc": {"x": float(ax), "y": float(ay), "z": float(az)},
+        "all": complete,
+        "pitch": e["pitch"], "roll": e["roll"], "yaw": e["heading"],
+        "acc": acc,
         "gyro": {
-            "x": math.degrees(float(gx)),
-            "y": math.degrees(float(gy)),
-            "z": math.degrees(float(gz)),
+            axis: (math.degrees(gyro[axis]) if gyro[axis] is not None else None)
+            for axis in ("x", "y", "z")
         },
         "temp": temperature,
+        "ok": any_measurement,
     }
 
 
@@ -175,38 +248,69 @@ def read_pressure():
 
 
 def sensor_worker():
+    """Read BNO055 and pressure independently so one device cannot block the other."""
     global sensor_state, orientation_state
     while True:
+        errors = []
+        bno_data = None
+        pressure_data = None
+
         try:
             bno_data = read_bno055()
-            pressure_data = read_pressure()
-
-            new_sensor_state = {
-                "acc": {k: round(v, 3) for k, v in bno_data["acc"].items()},
-                "gyro": {k: round(v, 3) for k, v in bno_data["gyro"].items()},
-                "temp": round(float(bno_data["temp"]), 2) if bno_data["temp"] is not None else None,
-                "pressure": round(pressure_data["pressure_kpa"], 3),
-                "pressure_kpa": round(pressure_data["pressure_kpa"], 3),
-                "pressure_mpa": round(pressure_data["pressure_mpa"], 6),
-                "adc_voltage": round(pressure_data["adc_voltage"], 4),
-                "pressure_voltage": round(pressure_data["pressure_voltage"], 4),
-                "depth": round(pressure_data["depth"], 3),
-                "sensor_ok": True,
-                "sensor_error": "",
-            }
-            new_orientation = {
-                "pitch": round(bno_data["pitch"], 2),
-                "roll": round(bno_data["roll"], 2),
-                "yaw": round(bno_data["yaw"], 2),
-            }
-            with state_lock:
-                sensor_state = new_sensor_state
-                orientation_state = new_orientation
         except Exception as exc:
-            with state_lock:
-                sensor_state["sensor_ok"] = False
-                sensor_state["sensor_error"] = str(exc)
-            print("[SENSOR] Read error:", exc)
+            errors.append(f"BNO055: {exc}")
+            print("[SENSOR] BNO055 read error:", exc)
+
+        try:
+            pressure_data = read_pressure()
+        except Exception as exc:
+            errors.append(f"ADS1115: {exc}")
+            print("[SENSOR] ADS1115 read error:", exc)
+
+        with state_lock:
+            # Start with a shallow copy and replace nested sensor structures explicitly.
+            updated = dict(sensor_state)
+            updated["timestamp"] = time.time()
+            updated["bno055_ok"] = bool(bno_data and bno_data["ok"])
+            updated["pressure_ok"] = pressure_data is not None
+
+            if bno_data is not None:
+                updated["bno055"] = bno_data["all"]
+                updated["acc"] = {
+                    k: (round(v, 3) if v is not None else None)
+                    for k, v in bno_data["acc"].items()
+                }
+                updated["gyro"] = {
+                    k: (round(v, 3) if v is not None else None)
+                    for k, v in bno_data["gyro"].items()
+                }
+                updated["temp"] = (round(bno_data["temp"], 2)
+                                   if bno_data["temp"] is not None else None)
+                updated["bno055_error"] = "" if bno_data["ok"] else "No valid measurement group"
+                orientation_state = {
+                    "pitch": bno_data["pitch"],
+                    "roll": bno_data["roll"],
+                    "yaw": bno_data["yaw"],
+                }
+            else:
+                updated["bno055_error"] = errors[-1] if errors else "BNO055 unavailable"
+
+            if pressure_data is not None:
+                updated.update({
+                    "pressure": round(pressure_data["pressure_kpa"], 3),
+                    "pressure_kpa": round(pressure_data["pressure_kpa"], 3),
+                    "pressure_mpa": round(pressure_data["pressure_mpa"], 6),
+                    "adc_voltage": round(pressure_data["adc_voltage"], 4),
+                    "pressure_voltage": round(pressure_data["pressure_voltage"], 4),
+                    "depth": round(pressure_data["depth"], 3),
+                })
+            else:
+                updated["pressure_error"] = errors[-1] if errors else "ADS1115 unavailable"
+
+            updated["sensor_ok"] = bool(updated["bno055_ok"] and updated["pressure_ok"])
+            updated["sensor_error"] = "; ".join(errors)
+            sensor_state = updated
+
         time.sleep(SENSOR_PERIOD)
 
 
@@ -338,38 +442,25 @@ def send_rc_override(commands, pwm_value):
 def pixhawk_worker():
     """Maintain MAVLink connection and heartbeat state."""
     global mav_connection
-
     while True:
         connection = None
         try:
-            print(
-                f"[PIXHAWK] Connecting {PIXHAWK_SERIAL} "
-                f"at {PIXHAWK_BAUD} baud..."
-            )
-
-            # Match the standalone test that successfully received HEARTBEAT.
-            # ArduPilotMega dialect is important for parsing ArduSub messages.
+            print(f"[PIXHAWK] Connecting {PIXHAWK_SERIAL} at {PIXHAWK_BAUD} baud...")
             connection = mavutil.mavlink_connection(
                 PIXHAWK_SERIAL,
                 baud=PIXHAWK_BAUD,
-                source_system=255,
                 autoreconnect=True,
+                source_system=255,
                 dialect="ardupilotmega",
                 robust_parsing=True,
             )
-
-            print("[PIXHAWK] Waiting for HEARTBEAT...")
-            heartbeat = connection.wait_heartbeat(timeout=15)
+            heartbeat = connection.wait_heartbeat(timeout=8)
             if heartbeat is None:
-                raise TimeoutError(
-                    "No MAVLink HEARTBEAT received within 15 seconds"
-                )
+                raise TimeoutError("No MAVLink HEARTBEAT received; check UART, baud rate and TELEM configuration")
 
             autopilot_name, vehicle_name, firmware_hint = describe_firmware(
                 heartbeat.autopilot, heartbeat.type
             )
-            heartbeat_mode = mavutil.mode_string_v10(heartbeat)
-
             with pixhawk_lock:
                 mav_connection = connection
                 pixhawk_state.update({
@@ -379,35 +470,22 @@ def pixhawk_worker():
                     "firmware_hint": firmware_hint,
                     "system_id": heartbeat.get_srcSystem(),
                     "component_id": heartbeat.get_srcComponent(),
-                    "mode": heartbeat_mode,
+                    "mode": mavutil.mode_string_v10(heartbeat),
                     "last_heartbeat": time.time(),
                     "error": "",
                 })
-
-            print(
-                "[PIXHAWK] HEARTBEAT OK | "
-                f"System: {heartbeat.get_srcSystem()} | "
-                f"Component: {heartbeat.get_srcComponent()} | "
-                f"Firmware: {firmware_hint} | Mode: {heartbeat_mode}"
-            )
+            print("[PIXHAWK] Heartbeat:", firmware_hint, "| mode:", mavutil.mode_string_v10(heartbeat))
 
             while True:
-                msg = connection.recv_match(
-                    type="HEARTBEAT",
-                    blocking=True,
-                    timeout=5,
-                )
-
+                msg = connection.recv_match(type="HEARTBEAT", blocking=True, timeout=3)
                 if msg is None:
                     with pixhawk_lock:
                         pixhawk_state["connected"] = False
-                        pixhawk_state["error"] = "Heartbeat timeout"
                         mav_connection = None
+                        pixhawk_state["error"] = "Heartbeat timeout"
                     raise TimeoutError("Pixhawk heartbeat timeout")
 
-                autopilot_name, vehicle_name, firmware_hint = describe_firmware(
-                    msg.autopilot, msg.type
-                )
+                autopilot_name, vehicle_name, firmware_hint = describe_firmware(msg.autopilot, msg.type)
                 with pixhawk_lock:
                     pixhawk_state.update({
                         "connected": True,
@@ -420,21 +498,19 @@ def pixhawk_worker():
                         "last_heartbeat": time.time(),
                         "error": "",
                     })
-
         except Exception as exc:
-            print("[PIXHAWK] MAVLink error:", repr(exc))
             with pixhawk_lock:
                 pixhawk_state["connected"] = False
-                pixhawk_state["error"] = str(exc)
                 mav_connection = None
-
-            if connection is not None:
-                try:
+                pixhawk_state["error"] = str(exc)
+            print("[PIXHAWK] MAVLink error:", exc)
+            try:
+                if connection is not None:
                     connection.close()
-                except Exception:
-                    pass
-
+            except Exception:
+                pass
             time.sleep(3)
+
 
 def motor_watchdog_worker():
     """Send neutral RC input if the browser command stream stops."""
