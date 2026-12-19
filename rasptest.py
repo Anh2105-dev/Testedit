@@ -32,7 +32,7 @@ CORS(app)
 # ------------------------- Configuration -----------------------
 I2C_BNO055_ADDRESS = 0x28
 I2C_ADS1115_ADDRESS = 0x48
-ADS_CHANNEL = ADS.P0                 # A0 on ADS1115
+ADS_CHANNEL = 0                    # A0: AnalogIn accepts channel index 0..3
 
 PIXHAWK_SERIAL = "/dev/serial0"
 # Common starting value only. Change if the UART on Pixhawk is configured
