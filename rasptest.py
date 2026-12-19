@@ -212,6 +212,16 @@ def sensor_worker():
 
 # ------------------------- Pixhawk MAVLink ----------------------
 pixhawk_lock = threading.Lock()
+mav_tx_lock = threading.Lock()
+mav_connection = None
+last_motor_command_time = 0.0
+last_pwm_value = 0
+MOTOR_CONTROL_ENABLED = os.getenv("ENABLE_PIXHAWK_MOTOR_CONTROL", "0") == "1"
+RC_MIN = 1100
+RC_NEUTRAL = 1500
+RC_MAX = 1900
+MOTOR_WATCHDOG_S = 0.45
+
 pixhawk_state = {
     "connected": False,
     "port": PIXHAWK_SERIAL,
@@ -224,7 +234,7 @@ pixhawk_state = {
     "mode": "Unknown",
     "last_heartbeat": None,
     "error": "Waiting for MAVLink heartbeat",
-    "motor_control_enabled": False,
+    "motor_control_enabled": MOTOR_CONTROL_ENABLED,
 }
 
 
@@ -252,8 +262,82 @@ def describe_firmware(autopilot_value, vehicle_value):
     return autopilot_name, vehicle_name, firmware_hint
 
 
+def command_to_rc_channels(commands, pwm_value):
+    """
+    Convert web directions to ArduSub RC input overrides.
+    CH1 pitch, CH2 roll, CH3 heave, CH4 yaw, CH5 surge, CH6 sway.
+    Slider 0..255 is thrust magnitude; 0 is neutral.
+    """
+    strength = clamp(float(pwm_value), 0.0, 255.0) / 255.0
+    axes = {"pitch": 0, "roll": 0, "heave": 0, "yaw": 0, "surge": 0, "sway": 0}
+
+    direction_map = {
+        "Tien": ("surge", 1), "Lui": ("surge", -1),
+        "Trai": ("sway", -1), "Phai": ("sway", 1),
+        "Quaytrai": ("yaw", -1), "Quayphai": ("yaw", 1),
+        "Lan": ("heave", -1), "Noi": ("heave", 1),
+        "Tientrai": ("surge", 1), "Tienphai": ("surge", 1),
+        "Luitrai": ("surge", -1), "Luiphai": ("surge", -1),
+        "Nghientruoc_Down": ("pitch", 1), "Nghientruoc_Up": ("pitch", -1),
+        "Nghiensau_Down": ("pitch", -1), "Nghiensau_Up": ("pitch", 1),
+        "Nghientrai_Down": ("roll", -1), "Nghientrai_Up": ("roll", 1),
+        "Nghienphai_Down": ("roll", 1), "Nghienphai_Up": ("roll", -1),
+    }
+
+    for command in commands:
+        item = direction_map.get(str(command).removesuffix("PS2"))
+        if item:
+            axis, sign = item
+            axes[axis] = clamp(axes[axis] + sign, -1.0, 1.0)
+
+    # Diagonal commands also add lateral direction.
+    for command in commands:
+        c = str(command).removesuffix("PS2")
+        if c in ("Tientrai", "Luitrai"):
+            axes["sway"] = -1
+        elif c in ("Tienphai", "Luiphai"):
+            axes["sway"] = 1
+
+    def to_pwm(axis_value):
+        return int(round(RC_NEUTRAL + axis_value * strength * (RC_MAX - RC_NEUTRAL)))
+
+    # RC_CHANNELS_OVERRIDE: 1..6 are ArduSub pilot axes; 7..8 ignored.
+    return (
+        to_pwm(axes["pitch"]), to_pwm(axes["roll"]),
+        to_pwm(axes["heave"]), to_pwm(axes["yaw"]),
+        to_pwm(axes["surge"]), to_pwm(axes["sway"]),
+        65535, 65535
+    )
+
+
+def send_rc_override(commands, pwm_value):
+    global last_motor_command_time
+    with pixhawk_lock:
+        conn = mav_connection
+        connected = pixhawk_state["connected"]
+        firmware = pixhawk_state["firmware_hint"]
+
+    if not MOTOR_CONTROL_ENABLED:
+        return False, "Motor control is locked. Set ENABLE_PIXHAWK_MOTOR_CONTROL=1 only after bench verification."
+    if not connected or conn is None:
+        return False, "Pixhawk heartbeat is not connected."
+    if "ArduPilot" not in firmware or "submarine" not in firmware.lower():
+        return False, "Detected firmware/vehicle is not confirmed as ArduSub."
+
+    channels = command_to_rc_channels(commands, pwm_value)
+    with mav_tx_lock:
+        conn.mav.rc_channels_override_send(
+            conn.target_system or 1,
+            conn.target_component or 1,
+            *channels
+        )
+    last_motor_command_time = time.monotonic()
+    return True, "RC override sent"
+
+
 def pixhawk_worker():
-    """Listen for heartbeats only. No actuator messages are sent in this phase."""
+    """Maintain MAVLink connection and heartbeat state."""
+    global mav_connection
     while True:
         connection = None
         try:
@@ -272,6 +356,7 @@ def pixhawk_worker():
                 heartbeat.autopilot, heartbeat.type
             )
             with pixhawk_lock:
+                mav_connection = connection
                 pixhawk_state.update({
                     "connected": True,
                     "autopilot": autopilot_name,
@@ -290,6 +375,7 @@ def pixhawk_worker():
                 if msg is None:
                     with pixhawk_lock:
                         pixhawk_state["connected"] = False
+                        mav_connection = None
                         pixhawk_state["error"] = "Heartbeat timeout"
                     raise TimeoutError("Pixhawk heartbeat timeout")
 
@@ -309,6 +395,7 @@ def pixhawk_worker():
         except Exception as exc:
             with pixhawk_lock:
                 pixhawk_state["connected"] = False
+                mav_connection = None
                 pixhawk_state["error"] = str(exc)
             print("[PIXHAWK] MAVLink error:", exc)
             try:
@@ -317,6 +404,21 @@ def pixhawk_worker():
             except Exception:
                 pass
             time.sleep(3)
+
+
+def motor_watchdog_worker():
+    """Send neutral RC input if the browser command stream stops."""
+    global last_motor_command_time
+    while True:
+        time.sleep(0.1)
+        if not MOTOR_CONTROL_ENABLED:
+            continue
+        if last_motor_command_time and (time.monotonic() - last_motor_command_time) > MOTOR_WATCHDOG_S:
+            try:
+                send_rc_override(["Dung"], 0)
+            except Exception as exc:
+                print("[MOTOR] Watchdog neutral error:", exc)
+            last_motor_command_time = 0.0
 
 
 # -------------------------- GPIO auxiliaries --------------------
@@ -437,20 +539,39 @@ def control():
         elif cmd in ("Dunglaynuoc", "DunglaynuocPS2"):
             GPIO.output(18, GPIO.LOW)
 
+    global last_pwm_value
+    if "pwmValue" in data:
+        try:
+            last_pwm_value = int(clamp(float(data["pwmValue"]), 0, 255))
+        except (TypeError, ValueError):
+            return jsonify({"status": "error", "reason": "pwmValue must be 0..255"}), 400
+
     motor_cmds = [cmd for cmd in cmds if cmd in MOTOR_COMMANDS]
     if motor_cmds:
+        try:
+            ok, message = send_rc_override(motor_cmds, last_pwm_value)
+        except Exception as exc:
+            ok, message = False, f"MAVLink send failed: {exc}"
         with pixhawk_lock:
             detected = pixhawk_state["firmware_hint"]
             connected = pixhawk_state["connected"]
+        if not ok:
+            return jsonify({
+                "status": "disabled",
+                "reason": message,
+                "pixhawk_connected": connected,
+                "firmware_hint": detected,
+                "motor_control_enabled": MOTOR_CONTROL_ENABLED,
+                "received_commands": motor_cmds,
+            }), 409
         return jsonify({
-            "status": "disabled",
-            "reason": "Motor output is locked until Pixhawk firmware and ROV control mapping are verified",
-            "pixhawk_connected": connected,
-            "firmware_hint": detected,
+            "status": "ok",
+            "message": message,
             "received_commands": motor_cmds,
-        }), 409
+            "pwmValue": last_pwm_value,
+        })
 
-    return jsonify({"status": "ok", "received": cmds})
+    return jsonify({"status": "ok", "received": cmds, "pwmValue": last_pwm_value})
 
 
 # ------------------------------ Camera --------------------------
@@ -513,6 +634,7 @@ def charts():
 # -------------------------- Start workers -----------------------
 threading.Thread(target=sensor_worker, daemon=True, name="sensor_worker").start()
 threading.Thread(target=pixhawk_worker, daemon=True, name="pixhawk_worker").start()
+threading.Thread(target=motor_watchdog_worker, daemon=True, name="motor_watchdog_worker").start()
 
 
 if __name__ == '__main__':
