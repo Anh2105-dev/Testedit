@@ -325,6 +325,12 @@ RC_MIN = 1100
 RC_NEUTRAL = 1500
 RC_MAX = 1900
 MOTOR_WATCHDOG_S = 0.45
+# Commissioning limit: slider 0..255 is capped to this value.
+# Start at 64 (~25% of the available RC range); raise only after bench tests.
+MOTOR_PWM_LIMIT = int(os.getenv("MOTOR_PWM_LIMIT", "64"))
+if not 1 <= MOTOR_PWM_LIMIT <= 255:
+    raise ValueError("MOTOR_PWM_LIMIT must be in the range 1..255")
+HEARTBEAT_MAX_AGE_S = 2.5
 
 pixhawk_state = {
     "connected": False,
@@ -420,15 +426,20 @@ def send_rc_override(commands, pwm_value):
         conn = mav_connection
         connected = pixhawk_state["connected"]
         firmware = pixhawk_state["firmware_hint"]
+        heartbeat_time = pixhawk_state["last_heartbeat"]
 
     if not MOTOR_CONTROL_ENABLED:
         return False, "Motor control is locked. Set ENABLE_PIXHAWK_MOTOR_CONTROL=1 only after bench verification."
     if not connected or conn is None:
         return False, "Pixhawk heartbeat is not connected."
+    if heartbeat_time is None or (time.time() - heartbeat_time) > HEARTBEAT_MAX_AGE_S:
+        return False, "Pixhawk heartbeat is stale; motor command rejected."
     if "ArduPilot" not in firmware or "submarine" not in firmware.lower():
         return False, "Detected firmware/vehicle is not confirmed as ArduSub."
 
-    channels = command_to_rc_channels(commands, pwm_value)
+    # Limit initial commissioning thrust even if the web slider is set to 255.
+    safe_pwm_value = min(max(float(pwm_value), 0.0), float(MOTOR_PWM_LIMIT))
+    channels = command_to_rc_channels(commands, safe_pwm_value)
     with mav_tx_lock:
         conn.mav.rc_channels_override_send(
             conn.target_system or 1,
@@ -575,6 +586,9 @@ def get_pixhawk_status():
         result["heartbeat_age_s"] = round(time.time() - result["last_heartbeat"], 2)
     else:
         result["heartbeat_age_s"] = None
+    result["motor_pwm_limit"] = MOTOR_PWM_LIMIT
+    result["motor_watchdog_s"] = MOTOR_WATCHDOG_S
+    result["motor_control_enabled"] = MOTOR_CONTROL_ENABLED
     return jsonify(result)
 
 
