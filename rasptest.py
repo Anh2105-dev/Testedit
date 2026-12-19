@@ -338,23 +338,38 @@ def send_rc_override(commands, pwm_value):
 def pixhawk_worker():
     """Maintain MAVLink connection and heartbeat state."""
     global mav_connection
+
     while True:
         connection = None
         try:
-            print(f"[PIXHAWK] Connecting {PIXHAWK_SERIAL} at {PIXHAWK_BAUD} baud...")
+            print(
+                f"[PIXHAWK] Connecting {PIXHAWK_SERIAL} "
+                f"at {PIXHAWK_BAUD} baud..."
+            )
+
+            # Match the standalone test that successfully received HEARTBEAT.
+            # ArduPilotMega dialect is important for parsing ArduSub messages.
             connection = mavutil.mavlink_connection(
                 PIXHAWK_SERIAL,
                 baud=PIXHAWK_BAUD,
-                autoreconnect=True,
                 source_system=255,
+                autoreconnect=True,
+                dialect="ardupilotmega",
+                robust_parsing=True,
             )
-            heartbeat = connection.wait_heartbeat(timeout=8)
+
+            print("[PIXHAWK] Waiting for HEARTBEAT...")
+            heartbeat = connection.wait_heartbeat(timeout=15)
             if heartbeat is None:
-                raise TimeoutError("No MAVLink HEARTBEAT received; check UART, baud rate and TELEM configuration")
+                raise TimeoutError(
+                    "No MAVLink HEARTBEAT received within 15 seconds"
+                )
 
             autopilot_name, vehicle_name, firmware_hint = describe_firmware(
                 heartbeat.autopilot, heartbeat.type
             )
+            heartbeat_mode = mavutil.mode_string_v10(heartbeat)
+
             with pixhawk_lock:
                 mav_connection = connection
                 pixhawk_state.update({
@@ -364,22 +379,35 @@ def pixhawk_worker():
                     "firmware_hint": firmware_hint,
                     "system_id": heartbeat.get_srcSystem(),
                     "component_id": heartbeat.get_srcComponent(),
-                    "mode": mavutil.mode_string_v10(heartbeat),
+                    "mode": heartbeat_mode,
                     "last_heartbeat": time.time(),
                     "error": "",
                 })
-            print("[PIXHAWK] Heartbeat:", firmware_hint, "| mode:", mavutil.mode_string_v10(heartbeat))
+
+            print(
+                "[PIXHAWK] HEARTBEAT OK | "
+                f"System: {heartbeat.get_srcSystem()} | "
+                f"Component: {heartbeat.get_srcComponent()} | "
+                f"Firmware: {firmware_hint} | Mode: {heartbeat_mode}"
+            )
 
             while True:
-                msg = connection.recv_match(type="HEARTBEAT", blocking=True, timeout=3)
+                msg = connection.recv_match(
+                    type="HEARTBEAT",
+                    blocking=True,
+                    timeout=5,
+                )
+
                 if msg is None:
                     with pixhawk_lock:
                         pixhawk_state["connected"] = False
-                        mav_connection = None
                         pixhawk_state["error"] = "Heartbeat timeout"
+                        mav_connection = None
                     raise TimeoutError("Pixhawk heartbeat timeout")
 
-                autopilot_name, vehicle_name, firmware_hint = describe_firmware(msg.autopilot, msg.type)
+                autopilot_name, vehicle_name, firmware_hint = describe_firmware(
+                    msg.autopilot, msg.type
+                )
                 with pixhawk_lock:
                     pixhawk_state.update({
                         "connected": True,
@@ -392,19 +420,21 @@ def pixhawk_worker():
                         "last_heartbeat": time.time(),
                         "error": "",
                     })
+
         except Exception as exc:
+            print("[PIXHAWK] MAVLink error:", repr(exc))
             with pixhawk_lock:
                 pixhawk_state["connected"] = False
-                mav_connection = None
                 pixhawk_state["error"] = str(exc)
-            print("[PIXHAWK] MAVLink error:", exc)
-            try:
-                if connection is not None:
-                    connection.close()
-            except Exception:
-                pass
-            time.sleep(3)
+                mav_connection = None
 
+            if connection is not None:
+                try:
+                    connection.close()
+                except Exception:
+                    pass
+
+            time.sleep(3)
 
 def motor_watchdog_worker():
     """Send neutral RC input if the browser command stream stops."""
