@@ -1,0 +1,92 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Biểu đồ cảm biến ROV</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    .grid-container {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 15px;
+      width: 95%;
+      margin: auto;
+    }
+    .grid-item { background: #f8f8f8; padding: 10px; border-radius: 8px; min-width: 0; }
+    canvas { width: 100%; height: 200px; }
+    h2 { text-align: center; }
+    @media (max-width: 900px) { .grid-container { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+    @media (max-width: 600px) { .grid-container { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <h2>Biểu đồ cảm biến ROV – BNO055 + ADS1115</h2>
+
+  <div class="grid-container">
+    <div class="grid-item"><canvas id="chartX"></canvas></div>
+    <div class="grid-item"><canvas id="chartY"></canvas></div>
+    <div class="grid-item"><canvas id="chartZ"></canvas></div>
+    <div class="grid-item"><canvas id="chartPitch"></canvas></div>
+    <div class="grid-item"><canvas id="chartRoll"></canvas></div>
+    <div class="grid-item"><canvas id="chartYaw"></canvas></div>
+    <div class="grid-item"><canvas id="chartPressure"></canvas></div>
+    <div class="grid-item"><canvas id="chartDepth"></canvas></div>
+  </div>
+
+  <script>
+    const createChart = (elementId, label, color) => {
+      const ctx = document.getElementById(elementId).getContext('2d');
+      return new Chart(ctx, {
+        type: 'line',
+        data: { labels: [], datasets: [{ label, data: [], borderColor: color,
+          borderWidth: 2, fill: false, tension: 0.3 }] },
+        options: { animation: false, responsive: true,
+          scales: { x: { display: false }, y: { beginAtZero: false } } }
+      });
+    };
+
+    const charts = {
+      X: createChart('chartX', 'Gia tốc X (m/s²)', 'red'),
+      Y: createChart('chartY', 'Gia tốc Y (m/s²)', 'green'),
+      Z: createChart('chartZ', 'Gia tốc Z (m/s²)', 'blue'),
+      Pitch: createChart('chartPitch', 'Pitch (deg)', 'purple'),
+      Roll: createChart('chartRoll', 'Roll (deg)', 'orange'),
+      Yaw: createChart('chartYaw', 'Yaw (deg)', 'cyan'),
+      Pressure: createChart('chartPressure', 'Áp suất (kPa)', 'brown'),
+      Depth: createChart('chartDepth', 'Độ sâu (m)', 'black')
+    };
+
+    const maxPoints = 50;
+    const updateChart = (chart, value) => {
+      if (value === null || value === undefined || !Number.isFinite(Number(value))) return;
+      chart.data.labels.push(new Date().toLocaleTimeString());
+      chart.data.datasets[0].data.push(Number(value));
+      if (chart.data.labels.length > maxPoints) {
+        chart.data.labels.shift();
+        chart.data.datasets[0].data.shift();
+      }
+      chart.update('none');
+    };
+
+    const sensorSource = new EventSource('/sensor_stream');
+    sensorSource.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      if (!data.sensor_ok) return;
+      updateChart(charts.X, data.acc?.x);
+      updateChart(charts.Y, data.acc?.y);
+      updateChart(charts.Z, data.acc?.z);
+      updateChart(charts.Pressure, data.pressure_kpa ?? data.pressure);
+      updateChart(charts.Depth, data.depth);
+    };
+
+    const orientationSource = new EventSource('/orientation_stream');
+    orientationSource.onmessage = (event) => {
+      const data = JSON.parse(event.data);
+      updateChart(charts.Pitch, data.pitch);
+      updateChart(charts.Roll, data.roll);
+      updateChart(charts.Yaw, data.yaw);
+    };
+  </script>
+</body>
+</html>
